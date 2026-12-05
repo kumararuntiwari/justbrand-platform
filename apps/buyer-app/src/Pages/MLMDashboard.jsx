@@ -25,6 +25,7 @@ function MLMDashboard({ member, onLogout }) {
   const [payouts, setPayouts] = useState([]);
   const [directTeam, setDirectTeam] = useState([]);
   const [transactions, setTransactions] = useState([]);
+  const [familyGifts, setFamilyGifts] = useState([]);
 
   // Mobile: collapse the sidebar into a toggleable menu (additive;
   // desktop layout is untouched — the toggle only appears ≤768px).
@@ -128,6 +129,14 @@ function MLMDashboard({ member, onLogout }) {
         );
       } catch {
         // Payout history is optional — dashboard still loads without it.
+      }
+
+      try {
+        const giftResponse = await api("/api/mlm/family-gifts", { token });
+        setFamilyGifts(Array.isArray(giftResponse?.gifts) ? giftResponse.gifts : []);
+      } catch (giftError) {
+        console.log("Family Gift progress unavailable:", giftError);
+        setFamilyGifts([]);
       }
     } catch (error) {
       if (error?.status === 401 || error?.status === 403) {
@@ -330,6 +339,13 @@ function MLMDashboard({ member, onLogout }) {
             onClick={() => setActiveMenu("history")}
           />
 
+          <MenuButton
+            icon="🎁"
+            text="Family Gifts"
+            active={activeMenu === "gifts"}
+            onClick={() => setActiveMenu("gifts")}
+          />
+
           <div style={styles.divider} />
 
           <div style={styles.menuTitle}>
@@ -370,6 +386,7 @@ function MLMDashboard({ member, onLogout }) {
               { id: "earnings", icon: "💵", text: "Earnings" },
               { id: "referral", icon: "🔗", text: "Referral" },
               { id: "history", icon: "📜", text: "Income History" },
+              { id: "gifts", icon: "🎁", text: "Family Gifts" },
               { id: "profile", icon: "👤", text: "My Profile" },
             ].map((item) => (
               <MenuButton
@@ -801,6 +818,55 @@ function MLMDashboard({ member, onLogout }) {
                 </div>
               )}
 
+            </PageBox>
+          )}
+
+          {activeMenu === "gifts" && (
+            <PageBox
+              icon="🎁"
+              title="Family Gifts"
+              subtitle="Track your progress across your complete Shopping Tree."
+            >
+              {familyGifts.length === 0 ? (
+                <p style={{ color: "#777" }}>
+                  No active gifts are configured yet.
+                </p>
+              ) : (
+                <div style={{ display: "grid", gap: 14 }}>
+                  {familyGifts.map((gift) => (
+                    <div
+                      key={gift.id}
+                      style={{
+                        border: "1px solid #eee",
+                        borderRadius: 12,
+                        padding: 16,
+                        background: "#fff",
+                      }}
+                    >
+                      <h3 style={{ margin: "0 0 8px", color: "#ff6b00" }}>
+                        🎁 {gift.name} — Level {gift.level}
+                      </h3>
+                      {gift.description && (
+                        <p style={{ margin: "0 0 10px", color: "#666" }}>
+                          {gift.description}
+                        </p>
+                      )}
+                      <p style={{ margin: "5px 0" }}>
+                        Required Members: {gift.configured ? gift.requiredMembers : "Not configured"}
+                      </p>
+                      <p style={{ margin: "5px 0" }}>
+                        Qualified Members: {gift.qualifiedMembers}
+                      </p>
+                      <p style={{ margin: "5px 0" }}>
+                        Remaining Members: {gift.configured ? gift.remainingMembers : "—"}
+                      </p>
+                      <strong style={{ color: gift.eligible ? "#16803c" : "#777" }}>
+                        {gift.eligible ? "Eligible" : gift.configured ? "In Progress" : "Awaiting Admin Configuration"}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
+              )}
             </PageBox>
           )}
 

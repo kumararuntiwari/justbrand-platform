@@ -7,7 +7,8 @@
 
 import Database from "better-sqlite3";
 
-const db = new Database("justbrand.db");
+const dbPath = process.env.JB_DATABASE_PATH || "/home/u465228778/justbrand-data/justbrand.db";
+const db = new Database(dbPath, { fileMustExist: true });
 
 db.pragma("journal_mode = WAL");
 

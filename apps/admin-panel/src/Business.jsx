@@ -904,8 +904,8 @@ function Business({
                   }}
                 >
                   {[
-                    { key: "directCommission", label: "Direct %" },
-                    { key: "levelCommission", label: "Level %" },
+                    { key: "directCommission", label: "First Direct Shopping %" },
+                    { key: "levelCommission", label: "Level 2–3 %" },
                     { key: "binaryCommission", label: "Binary %" },
                     { key: "shoppingCommission", label: "Shopping %" },
                     { key: "returnPeriodDays", label: "Return Window (days)" },

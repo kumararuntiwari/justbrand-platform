@@ -99,10 +99,13 @@ async function startServer() {
   );
 
   let stderrTail = "";
+  let stdoutTail = "";
   server.stderr.on("data", (d) => {
     stderrTail = (stderrTail + d.toString()).slice(-4000);
   });
-  server.stdout.on("data", () => {});
+  server.stdout.on("data", (d) => {
+    stdoutTail = (stdoutTail + d.toString()).slice(-4000);
+  });
 
   // Wait for readiness by polling the health endpoint (no fixed sleep).
   const deadline = Date.now() + 15000;
@@ -120,7 +123,7 @@ async function startServer() {
     await new Promise((r) => setTimeout(r, 200));
   }
 
-  return { server, ready, getStderr: () => stderrTail };
+  return { server, ready, getStderr: () => stderrTail, getStdout: () => stdoutTail };
 }
 
 // -----------------------------------------------------
@@ -705,13 +708,14 @@ async function runFlow() {
 // Runner
 // -----------------------------------------------------
 
-const { server, ready, getStderr } = await startServer();
+const { server, ready, getStderr, getStdout } = await startServer();
 
 try {
   if (!ready) {
     failed++;
     console.log("✗ FAIL: backend did not become ready in time");
-    console.log(getStderr());
+    console.log("BACKEND STDOUT:", getStdout());
+    console.log("BACKEND STDERR:", getStderr());
   } else {
     await runFlow();
   }
