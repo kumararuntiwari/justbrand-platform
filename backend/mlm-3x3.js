@@ -114,6 +114,8 @@ export function initMlm3x3() {
     )
   `).run();
 
+  addColumn("mlm_3x3_settings", "categoryPercentages", "TEXT NOT NULL DEFAULT '{}'");
+
   for (const type of TYPES) {
     const defaults = DEFAULTS[type];
     db.prepare(`
@@ -239,6 +241,7 @@ function normalizeSettingsRow(row, type) {
       : fallback.calculationBase,
     maxLevels: Number(row.maxLevels) || fallback.maxLevels,
     chainLimit: Number(row.chainLimit) || fallback.chainLimit,
+    categoryPercentages: parseJson(row.categoryPercentages, {}),
     updatedAt: row.updatedAt || null,
     updatedBy: row.updatedBy || null,
   };
@@ -294,10 +297,28 @@ function validateSettings(input) {
       errors.push(`${TYPE_LABEL[type]} effective date is invalid.`);
     }
 
+    let categoryPercentages = current.categoryPercentages || {};
+    if (type === "timewise" && raw.categoryPercentages !== undefined) {
+      if (!raw.categoryPercentages || typeof raw.categoryPercentages !== "object" || Array.isArray(raw.categoryPercentages)) {
+        errors.push("Time-wise category percentages must be an object.");
+      } else {
+        categoryPercentages = {};
+        for (const [category, value] of Object.entries(raw.categoryPercentages)) {
+          const rate = Number(value);
+          if (!category.trim() || !Number.isFinite(rate) || rate < 0 || rate > 100) {
+            errors.push("Each category percentage must be between 0 and 100.");
+          } else {
+            categoryPercentages[category] = rate;
+          }
+        }
+      }
+    }
+
     next[type] = {
       ...current,
       enabled,
       percentage,
+      categoryPercentages,
       effectiveFrom: effectiveFrom || current.effectiveFrom,
       calculationBase,
       maxLevels,
@@ -327,7 +348,8 @@ export function saveMlm3x3Settings(input, actor, note = "") {
       a.effectiveFrom !== b.effectiveFrom ||
       a.calculationBase !== b.calculationBase ||
       Number(a.maxLevels) !== Number(b.maxLevels) ||
-      Number(a.chainLimit) !== Number(b.chainLimit)
+      Number(a.chainLimit) !== Number(b.chainLimit) ||
+      JSON.stringify(a.categoryPercentages || {}) !== JSON.stringify(b.categoryPercentages || {})
     );
   });
 
@@ -339,7 +361,7 @@ export function saveMlm3x3Settings(input, actor, note = "") {
       db.prepare(`
         UPDATE mlm_3x3_settings
         SET enabled = ?, percentage = ?, effectiveFrom = ?, calculationBase = ?,
-            maxLevels = ?, chainLimit = ?, updatedAt = ?, updatedBy = ?
+            maxLevels = ?, chainLimit = ?, categoryPercentages = ?, updatedAt = ?, updatedBy = ?
         WHERE earningType = ?
       `).run(
         row.enabled ? 1 : 0,
@@ -348,6 +370,7 @@ export function saveMlm3x3Settings(input, actor, note = "") {
         row.calculationBase,
         row.maxLevels,
         row.chainLimit,
+        JSON.stringify(row.categoryPercentages || {}),
         now(),
         actor,
         type
@@ -390,6 +413,7 @@ export function captureMlm3x3OrderSnapshot({
   shoppingAt,
   phone,
   bases,
+  categoryBases,
 }) {
   const member = db
     .prepare(`SELECT memberId FROM mlm_members WHERE mobile = ? LIMIT 1`)
@@ -409,6 +433,7 @@ export function captureMlm3x3OrderSnapshot({
       calculationBase: rule.calculationBase,
       maxLevels: Number(rule.maxLevels),
       chainLimit: Number(rule.chainLimit),
+      categoryPercentages: type === "timewise" ? (rule.categoryPercentages || {}) : {},
     };
   }
 
@@ -424,7 +449,7 @@ export function captureMlm3x3OrderSnapshot({
     member?.memberId || null,
     shoppingAt || now(),
     JSON.stringify(active),
-    JSON.stringify(bases || {}),
+    JSON.stringify({ ...(bases || {}), categoryBases: categoryBases || {} }),
     now()
   );
 }
@@ -521,6 +546,7 @@ function commissionCandidates(order, snapshot, buyer) {
     calculationBase: settings[type]?.calculationBase || "product_total",
     maxLevels: Number(settings[type]?.maxLevels) || 1,
     chainLimit: Number(settings[type]?.chainLimit) || 1,
+    categoryPercentages: settings[type]?.categoryPercentages || {},
     effectiveFrom: settings[type]?.effectiveFrom || null,
   });
 
@@ -559,9 +585,11 @@ function commissionCandidates(order, snapshot, buyer) {
   const timeRule = purpose("timewise");
   if (
     settings.timewise?.enabled &&
-    timeRule.percentage > 0 &&
     buyer.parentId &&
-    bases[timeRule.calculationBase] > 0
+    (Object.keys(timeRule.categoryPercentages || {}).length > 0
+      ? Object.entries(bases.categoryBases || {}).some(([category, value]) =>
+          Number(value) > 0 && Number(timeRule.categoryPercentages[category]) > 0)
+      : timeRule.percentage > 0 && bases[timeRule.calculationBase] > 0)
   ) {
     let current = db
       .prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
@@ -571,7 +599,6 @@ function commissionCandidates(order, snapshot, buyer) {
 
     while (
       current &&
-      level <= timeRule.maxLevels &&
       added < timeRule.chainLimit
     ) {
       if (
@@ -582,8 +609,26 @@ function commissionCandidates(order, snapshot, buyer) {
           order.id
         )
       ) {
+        const rates = timeRule.categoryPercentages || {};
+        const categoryBreakdown = Object.entries(bases.categoryBases || {})
+          .map(([category, value]) => ({
+            category,
+            baseAmount: round2(value),
+            percentage: Number(rates[category]) || 0,
+            amount: round2((Number(value) * (Number(rates[category]) || 0)) / 100),
+          }))
+          .filter((item) => item.baseAmount > 0 && item.percentage > 0 && item.amount > 0);
+        const categoryBaseAmount = round2(categoryBreakdown.reduce((sum, item) => sum + item.baseAmount, 0));
+        const categoryAmount = round2(categoryBreakdown.reduce((sum, item) => sum + item.amount, 0));
+        const useCategoryRates = Object.keys(rates).length > 0;
         candidates.push({
           ...timeRule,
+          percentage: useCategoryRates && categoryBaseAmount > 0
+            ? round2(categoryAmount * 100 / categoryBaseAmount)
+            : timeRule.percentage,
+          calculatedBaseAmount: useCategoryRates ? categoryBaseAmount : null,
+          calculatedAmount: useCategoryRates ? categoryAmount : null,
+          categoryBreakdown: useCategoryRates ? categoryBreakdown : [],
           member: current,
           reason: `timewise-level-${level}`,
           level,
@@ -635,13 +680,19 @@ export function generateMlm3x3CommissionsForOrder(order) {
         continue;
       }
 
-      const baseAmount = round2(snapshot.bases[candidate.calculationBase]);
+      const categoryBased = candidate.type === "timewise" &&
+        Object.keys(candidate.categoryPercentages || {}).length > 0;
+      const baseAmount = round2(categoryBased
+        ? candidate.calculatedBaseAmount
+        : snapshot.bases[candidate.calculationBase]);
       if (baseAmount <= 0) {
         skipped += 1;
         continue;
       }
 
-      const amount = round2((baseAmount * candidate.percentage) / 100);
+      const amount = round2(categoryBased
+        ? candidate.calculatedAmount
+        : (baseAmount * candidate.percentage) / 100);
       if (amount <= 0) {
         skipped += 1;
         continue;
@@ -655,6 +706,7 @@ export function generateMlm3x3CommissionsForOrder(order) {
         baseAmount,
         maxLevels: candidate.maxLevels,
         chainLimit: candidate.chainLimit,
+        categoryBreakdown: candidate.categoryBreakdown || [],
         effectiveFrom: candidate.effectiveFrom,
         reason: candidate.reason,
         shoppingAt: snapshot.shoppingAt,

@@ -77,12 +77,17 @@ async function startServer() {
   rmSync(TMP_DIR, { recursive: true, force: true });
   mkdirSync(TMP_DIR, { recursive: true });
 
+  // Create an isolated SQLite file before backend starts.
+  const initDb = new Database(DB_PATH);
+  initDb.close();
+
   const server = spawn(process.execPath, [BACKEND_ENTRY], {
     cwd: TMP_DIR,
     stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
       PORT: String(PORT),
+      JB_DATABASE_PATH: DB_PATH,
       JWT_SECRET: "jb-family-3x3-test-secret-local-only",
       // Deliberately NOT setting MLM_ALLOW_ROOT_REGISTRATION: this
       // suite verifies that public registration requires a sponsor.

@@ -344,6 +344,15 @@ function ensureProductStockColumn() {
 
 ensureProductStockColumn();
 
+// Additive product variants: existing products remain unchanged.
+function ensureProductVariantColumns() {
+  const existing = new Set(db.prepare("PRAGMA table_info(products)").all().map(c => c.name));
+  if (!existing.has("sizes")) db.prepare("ALTER TABLE products ADD COLUMN sizes TEXT").run();
+  if (!existing.has("colors")) db.prepare("ALTER TABLE products ADD COLUMN colors TEXT").run();
+}
+ensureProductVariantColumns();
+
+
 // =====================================
 // SITE CONTENT TABLES (additive)
 // =====================================
@@ -394,6 +403,12 @@ db.prepare(`
 `).run();
 
 console.log("Family gifts table ready.");
+
+// Additive migration: preserve existing gifts and require admin configuration.
+const familyGiftColumns = db.prepare("PRAGMA table_info(family_gifts)").all().map(c => c.name);
+if (!familyGiftColumns.includes("requiredMembers")) {
+  db.prepare("ALTER TABLE family_gifts ADD COLUMN requiredMembers INTEGER NOT NULL DEFAULT 0").run();
+}
 
 // =====================================
 // CATEGORIES TABLE (Phase 1 — additive)
@@ -1307,9 +1322,16 @@ function validateGiftPayload(body, { partial = false } = {}) {
 
   if (!partial || body.level !== undefined) {
     const level = Number(body.level);
-    if (!Number.isInteger(level) || level < 1 || level > 3)
-      errors.push("Level must be 1, 2 or 3.");
+    if (!Number.isInteger(level) || level < 1)
+      errors.push("Level must be a whole number greater than 0.");
     else out.level = level;
+  }
+
+  if (!partial || body.requiredMembers !== undefined) {
+    const requiredMembers = Number(body.requiredMembers);
+    if (!Number.isInteger(requiredMembers) || requiredMembers < 1)
+      errors.push("Required Members must be a whole number greater than 0.");
+    else out.requiredMembers = requiredMembers;
   }
 
   if (!partial || body.name !== undefined) {
@@ -1356,11 +1378,12 @@ app.post(
     try {
       const info = db
         .prepare(`
-          INSERT INTO family_gifts (level, name, description, eligibility, active, createdAt, updatedAt)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO family_gifts (level, requiredMembers, name, description, eligibility, active, createdAt, updatedAt)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           out.level,
+          out.requiredMembers,
           out.name,
           out.description || "",
           out.eligibility || "",
@@ -1412,10 +1435,11 @@ app.put(
 
       db.prepare(`
         UPDATE family_gifts
-        SET level = ?, name = ?, description = ?, eligibility = ?, active = ?, updatedAt = ?
+        SET level = ?, requiredMembers = ?, name = ?, description = ?, eligibility = ?, active = ?, updatedAt = ?
         WHERE id = ?
       `).run(
         merged.level,
+        merged.requiredMembers,
         merged.name,
         merged.description,
         merged.eligibility,

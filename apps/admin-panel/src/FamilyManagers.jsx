@@ -298,7 +298,7 @@ function LevelCommissionsEditor({ token, isSuper, onMessage }) {
 // GET /api/family/gifts (active only).
 // ---------------------------------------------------------
 
-const GIFT_EMPTY = { level: 1, name: "", description: "", eligibility: "", active: true };
+const GIFT_EMPTY = { level: 1, requiredMembers: 1, name: "", description: "", eligibility: "", active: true };
 
 function FamilyGiftsManager({ token, onMessage }) {
   const [gifts, setGifts] = useState([]);
@@ -341,6 +341,7 @@ function FamilyGiftsManager({ token, onMessage }) {
     if (!d.name.trim()) e.name = "Gift name required.";
     else if (d.name.length > 120) e.name = "Max 120 characters.";
 
+    if (!Number.isInteger(Number(d.requiredMembers)) || Number(d.requiredMembers) < 1) e.requiredMembers = "Required Members कम से कम 1 होना चाहिए.";
     if (d.eligibility.length > 200) e.eligibility = "Max 200 characters.";
     if (d.description.length > 500) e.description = "Max 500 characters.";
 
@@ -370,6 +371,7 @@ function FamilyGiftsManager({ token, onMessage }) {
         },
         body: JSON.stringify({
           level: Number(draft.level),
+          requiredMembers: Number(draft.requiredMembers),
           name: draft.name.trim(),
           description: draft.description.trim(),
           eligibility: draft.eligibility.trim(),
@@ -456,7 +458,7 @@ function FamilyGiftsManager({ token, onMessage }) {
           <div>
             <h2>🎁 Level-wise Gifts</h2>
             <p>
-              JustBrand Family levels (1–3) के gifts configure करें। Active
+              Unlimited Family levels के gifts और हर gift के लिए Required Members configure करें। Active
               gifts members को Family pages पर दिखते हैं।
             </p>
           </div>
@@ -479,15 +481,7 @@ function FamilyGiftsManager({ token, onMessage }) {
             <div className="cm-grid2">
               <label className="cm-field">
                 <span className="cm-field-label">Level *</span>
-                <select
-                  className="cm-input"
-                  value={draft.level}
-                  onChange={(e) => setDraft({ ...draft, level: Number(e.target.value) })}
-                >
-                  <option value={1}>Level 1</option>
-                  <option value={2}>Level 2</option>
-                  <option value={3}>Level 3</option>
-                </select>
+                <input className="cm-input" type="number" min="1" step="1" value={draft.level} onChange={(e) => setDraft({ ...draft, level: e.target.value })} />
               </label>
               <label className="cm-field">
                 <span className="cm-field-label">Gift name *</span>
@@ -499,6 +493,10 @@ function FamilyGiftsManager({ token, onMessage }) {
                 />
               </label>
             </div>
+            <label className="cm-field">
+              <span className="cm-field-label">Required Members *</span>
+              <input className="cm-input" type="number" min="1" step="1" value={draft.requiredMembers} onChange={(e) => setDraft({ ...draft, requiredMembers: e.target.value })} />
+            </label>
             <label className="cm-field">
               <span className="cm-field-label">Description</span>
               <textarea
@@ -554,6 +552,7 @@ function FamilyGiftsManager({ token, onMessage }) {
                 <tr>
                   <th>Level</th>
                   <th>Gift</th>
+                  <th>Required Members</th>
                   <th>Description</th>
                   <th>Eligibility</th>
                   <th>Status</th>
@@ -564,22 +563,12 @@ function FamilyGiftsManager({ token, onMessage }) {
                 {gifts.map((gift) =>
                   editing === gift.id ? (
                     <tr key={gift.id}>
-                      <td colSpan={6}>
+                      <td colSpan={7}>
                         <div className="cm-bannerform">
                           <div className="cm-grid2">
                             <label className="cm-field">
                               <span className="cm-field-label">Level *</span>
-                              <select
-                                className="cm-input"
-                                value={draft.level}
-                                onChange={(e) =>
-                                  setDraft({ ...draft, level: Number(e.target.value) })
-                                }
-                              >
-                                <option value={1}>Level 1</option>
-                                <option value={2}>Level 2</option>
-                                <option value={3}>Level 3</option>
-                              </select>
+                              <input className="cm-input" type="number" min="1" step="1" value={draft.level} onChange={(e) => setDraft({ ...draft, level: e.target.value })} />
                             </label>
                             <label className="cm-field">
                               <span className="cm-field-label">Gift name *</span>
@@ -593,6 +582,10 @@ function FamilyGiftsManager({ token, onMessage }) {
                               />
                             </label>
                           </div>
+                          <label className="cm-field">
+                            <span className="cm-field-label">Required Members *</span>
+                            <input className="cm-input" type="number" min="1" step="1" value={draft.requiredMembers} onChange={(e) => setDraft({ ...draft, requiredMembers: e.target.value })} />
+                          </label>
                           <label className="cm-field">
                             <span className="cm-field-label">Description</span>
                             <textarea
@@ -653,6 +646,7 @@ function FamilyGiftsManager({ token, onMessage }) {
                       <td>
                         <strong>{gift.name}</strong>
                       </td>
+                      <td>{gift.requiredMembers || "Configure"}</td>
                       <td>{gift.description || "—"}</td>
                       <td>{gift.eligibility || "—"}</td>
                       <td>
@@ -669,6 +663,7 @@ function FamilyGiftsManager({ token, onMessage }) {
                             onClick={() => {
                               setDraft({
                                 level: gift.level,
+                                requiredMembers: gift.requiredMembers || "",
                                 name: gift.name,
                                 description: gift.description || "",
                                 eligibility: gift.eligibility || "",

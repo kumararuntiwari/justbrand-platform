@@ -1332,6 +1332,10 @@ function processPendingEligiblePlacements(memberIdFilter = null, actor = "system
 function confirmShoppingEligibility(order, actor = "system") {
   if (!order) return { confirmed: false, reason: "no-order" };
 
+  if (order.status !== "Delivered") {
+    return { confirmed: false, reason: "order-not-delivered" };
+  }
+
   if (["Cancelled", "Returned", "Refunded"].includes(order.status)) {
     return { confirmed: false, reason: "order-not-deliverable" };
   }
@@ -1492,11 +1496,35 @@ function releaseDueCommissions() {
 }
 
 function voidCommissionsForOrder(orderId) {
-  db.prepare(`
-    UPDATE mlm_commissions
-    SET status = 'Void'
-    WHERE orderId = ? AND status = 'Pending'
-  `).run(orderId);
+  const rows = db.prepare(`
+    SELECT * FROM mlm_commissions
+    WHERE orderId = ? AND source IS NULL
+      AND status IN ('Pending', 'Payable', 'Paid')
+  `).all(orderId);
+
+  if (!rows.length) return;
+
+  const reverse = db.transaction(() => {
+    for (const row of rows) {
+      if (row.status === 'Payable') {
+        const amount = Number(row.amount) || 0;
+        db.prepare(`
+          UPDATE mlm_wallets
+          SET balance = MAX(0, balance - ?),
+              totalEarned = MAX(0, totalEarned - ?),
+              updatedAt = ?
+          WHERE memberId = ?
+        `).run(amount, amount, now(), row.memberId);
+      }
+
+      const nextStatus = row.status === 'Paid' ? 'Reversed' : 'Void';
+      db.prepare(`
+        UPDATE mlm_commissions SET status = ? WHERE id = ?
+      `).run(nextStatus, row.id);
+    }
+  });
+
+  reverse();
 }
 
 function generateCommissionsForOrder(order) {
@@ -1546,24 +1574,78 @@ function generateCommissionsForOrder(order) {
       });
     }
 
-    // Upline commissions: direct referrer (level 1) and above.
+    // Direct commission: only the actual direct sponsor, only once,
+    // and only on the member's first eligible Delivered shopping.
+    const referral = db.prepare(
+      `SELECT sponsorId, introductionType FROM mlm_referrals WHERE memberId = ? LIMIT 1`
+    ).get(buyerAsMember.memberId);
+
+    let introductionType = referral?.introductionType || null;
+    let directSponsorId = referral?.sponsorId || buyerAsMember.sponsorId || null;
+
+    // Legacy members without a referral row retain the original
+    // first-three-direct-introductions classification.
+    if (!introductionType && directSponsorId) {
+      const prior = Number(db.prepare(`
+        SELECT COUNT(*) AS count FROM mlm_members
+        WHERE sponsorId = ? AND id <= ?
+      `).get(directSponsorId, buyerAsMember.id)?.count || 0);
+      introductionType = prior <= 3 ? "direct" : "spillover";
+    }
+
+    const earlierEligibleShopping = db.prepare(`
+      SELECT 1
+      FROM mlm_eligibility_events e
+      JOIN orders o ON o.id = e.orderId
+      WHERE e.memberId = ?
+        AND e.status = 'Confirmed'
+        AND o.status = 'Delivered'
+        AND IFNULL(o.paymentStatus, 'Pending') != 'Refunded'
+        AND (o.createdAt < ? OR (o.createdAt = ? AND o.id < ?))
+      LIMIT 1
+    `).get(
+      buyerAsMember.memberId,
+      order.createdAt,
+      order.createdAt,
+      order.id
+    );
+
+    if (
+      rules.directCommission > 0 &&
+      introductionType === "direct" &&
+      directSponsorId &&
+      !earlierEligibleShopping
+    ) {
+      const sponsor = db.prepare(`
+        SELECT memberId FROM mlm_members
+        WHERE memberId = ? AND status = 'active'
+        LIMIT 1
+      `).get(directSponsorId);
+
+      if (sponsor && sponsor.memberId !== buyerAsMember.memberId) {
+        records.push({
+          memberId: sponsor.memberId,
+          type: "direct",
+          description: `First direct referral shopping commission (${rules.directCommission}%) on order ${order.orderNumber}`,
+          amount: (orderTotal * rules.directCommission) / 100,
+        });
+      }
+    }
+
+    // Existing placement-level commissions continue in the same ledger.
+    // Level 1 is reserved for the direct sponsor rule above.
     let current = buyerAsMember.parentId
-      ? db
-          .prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
+      ? db.prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
           .get(buyerAsMember.parentId)
       : null;
 
-    let level = 1;
-
-    // Level-wise overrides (admin-configurable, additive). Falls back
-    // to the flat rules values when no override exists, so existing
-    // behaviour and data are unchanged.
+    let level = 2;
     let levelOverrides = {};
     try {
-      const row = db
-        .prepare(`SELECT value FROM mlm_settings WHERE key = 'level_commissions'`)
-        .get();
-      if (row && row.value) {
+      const row = db.prepare(
+        `SELECT value FROM mlm_settings WHERE key = 'level_commissions'`
+      ).get();
+      if (row?.value) {
         const parsed = JSON.parse(row.value);
         if (parsed && typeof parsed === "object") levelOverrides = parsed;
       }
@@ -1575,25 +1657,21 @@ function generateCommissionsForOrder(order) {
       const override = Number(levelOverrides[`level${level}`]);
       const percentage = Number.isFinite(override) && override >= 0
         ? override
-        : level === 1
-        ? rules.directCommission
         : rules.levelCommission;
 
       if (percentage > 0) {
         records.push({
           memberId: current.memberId,
-          type: level === 1 ? "direct" : "level",
+          type: "level",
           description: `Level ${level} commission (${percentage}%) on order ${order.orderNumber}`,
           amount: (orderTotal * percentage) / 100,
         });
       }
 
       current = current.parentId
-        ? db
-            .prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
+        ? db.prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
             .get(current.parentId)
         : null;
-
       level += 1;
     }
   }
@@ -2438,6 +2516,16 @@ businessRouter.get(
   }
 );
 
+
+function normalizeProductVariants(value) {
+  let items = value;
+  if (typeof items === "string") {
+    try { items = JSON.parse(items); } catch { items = items.split(","); }
+  }
+  if (!Array.isArray(items)) return [];
+  return [...new Set(items.map(v => clean(String(v || "")).slice(0, 40)).filter(Boolean))].slice(0, 30);
+}
+
 businessRouter.post(
   "/api/sellers/products",
   requireAuth,
@@ -2541,16 +2629,18 @@ businessRouter.post(
         return res.status(400).json({ success: false, message: stockInput.message });
       }
       const stock = stockInput.unset ? null : stockInput.stock;
+      const sizes = normalizeProductVariants(req.body.sizes);
+      const colors = normalizeProductVariants(req.body.colors);
 
       const result = db.prepare(`
         INSERT INTO products (
           sellerId, sellerName, sku, name, category, subCategory, price, comparePrice,
-          image, images, description, shortDetails, status, createdAt,
+          image, images, description, shortDetails, sizes, colors, status, createdAt,
           hsnCode, gstRate, gstSource, gstApproved, deliveryCharge, platformCharge, mlmCommission,
           customerPrice, pricingUpdatedAt, stock,
           taxTreatment, gstInvoiceAllowed, sellerTaxSnapshot, taxTreatmentReason
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         seller.sellerCode,
         seller.name,
@@ -2564,6 +2654,8 @@ businessRouter.post(
         JSON.stringify(images),
         clean(req.body.description),
         clean(req.body.shortDetails),
+        JSON.stringify(sizes),
+        JSON.stringify(colors),
         now(),
         hsnCode, gst.gstRate, gst.source, 0, pricing.deliveryCharge, pricing.platformCharge,
         pricing.mlmCommission, pricing.customerPrice, now(), stock,
@@ -2700,12 +2792,14 @@ businessRouter.put(
       const stock = stockInput.unset ? product.stock ?? null : stockInput.stock;
 
       const pricing = calculateCustomerPricing(price, gst.gstRate, gst.priceIncludesGst);
+      const sizes = req.body.sizes !== undefined ? normalizeProductVariants(req.body.sizes) : normalizeProductVariants(product.sizes);
+      const colors = req.body.colors !== undefined ? normalizeProductVariants(req.body.colors) : normalizeProductVariants(product.colors);
 
       // Edited products go back to admin approval and pricing is recalculated.
       db.prepare(`
         UPDATE products
         SET name = ?, category = ?, subCategory = ?, price = ?, comparePrice = ?, sku = ?,
-            image = ?, images = ?, description = ?, shortDetails = ?, status = 'Pending',
+            image = ?, images = ?, description = ?, shortDetails = ?, sizes = ?, colors = ?, status = 'Pending',
             rejectionReason = NULL,
             hsnCode = ?, gstRate = ?, gstSource = ?, gstApproved = 0,
             deliveryCharge = ?, platformCharge = ?,
@@ -2714,7 +2808,7 @@ businessRouter.put(
         WHERE id = ?
       `).run(
         name, category, subCategory, price, comparePrice, sku || null, images[0], JSON.stringify(images),
-        description, shortDetails,
+        description, shortDetails, JSON.stringify(sizes), JSON.stringify(colors),
         hsnCode, gst.gstRate, gst.source, pricing.deliveryCharge, pricing.platformCharge,
         pricing.mlmCommission, pricing.customerPrice, now(), stock,
         gst.taxTreatment ?? null, gst.gstInvoiceAllowed ?? 1,
@@ -3726,6 +3820,12 @@ businessRouter.post(
             taxable_total:
               totals.tax?.totals?.taxableValue ?? totals.baseTotal,
           },
+          categoryBases: resolvedItems.reduce((acc, { product, quantity }) => {
+            const category = String(product.category || "Uncategorized").trim();
+            const price = Number(product.price) || 0;
+            acc[category] = (acc[category] || 0) + price * Number(quantity || 0);
+            return acc;
+          }, {}),
         });
 
         resolvedItems.forEach(({ product, quantity }) => {
@@ -4240,6 +4340,64 @@ businessRouter.get(
         pending: pendingRow?.total || 0,
       },
       rules: getMlmRules(),
+    });
+  }
+);
+
+
+// =====================================================
+// FAMILY GIFTS — MEMBER PROGRESS (read-only)
+// =====================================================
+businessRouter.get(
+  "/api/mlm/family-gifts",
+  requireAuth,
+  requireType("member"),
+  loadMember,
+  (req, res) => {
+    const gifts = db.prepare(`
+      SELECT id, level, name, description, eligibility, requiredMembers
+      FROM family_gifts
+      WHERE active = 1
+      ORDER BY level ASC, id ASC
+    `).all();
+
+    const progress = db.prepare(`
+      WITH RECURSIVE downstream(memberId) AS (
+        SELECT memberId
+        FROM mlm_members
+        WHERE parentId = ?
+        UNION
+        SELECT child.memberId
+        FROM mlm_members child
+        JOIN downstream parent ON child.parentId = parent.memberId
+      )
+      SELECT COUNT(DISTINCT d.memberId) AS qualifiedMembers
+      FROM downstream d
+      JOIN mlm_eligibility_events e
+        ON e.memberId = d.memberId AND e.status = 'Confirmed'
+      JOIN mlm_placements p
+        ON p.memberId = d.memberId AND p.status = 'Placed'
+    `).get(req.member.memberId);
+
+    const qualifiedMembers = Number(progress?.qualifiedMembers || 0);
+
+    res.json({
+      success: true,
+      qualifiedMembers,
+      gifts: gifts.map(gift => {
+        const requiredMembers = Number(gift.requiredMembers || 0);
+        const configured = requiredMembers > 0;
+        return {
+          ...gift,
+          requiredMembers,
+          configured,
+          qualifiedMembers,
+          remainingMembers: configured
+            ? Math.max(0, requiredMembers - qualifiedMembers)
+            : null,
+          eligible: configured && qualifiedMembers >= requiredMembers
+        };
+      })
     });
   }
 );

@@ -62,6 +62,7 @@ function editable(settings) {
       calculationBase: row.calculationBase || "product_total",
       maxLevels: Number(row.maxLevels) || 1,
       chainLimit: Number(row.chainLimit) || 1,
+      categoryPercentages: row.categoryPercentages || {},
     };
   }
   return result;
@@ -105,6 +106,7 @@ function FamilyEarningSettings({ token, isSuper, isFinance, onMessage }) {
   const [typeFilter, setTypeFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [errors, setErrors] = useState({});
+  const [categories, setCategories] = useState([]);
 
   async function loadSettings() {
     setLoading(true);
@@ -116,6 +118,11 @@ function FamilyEarningSettings({ token, isSuper, isFinance, onMessage }) {
       if (!response.ok || !data?.success) {
         throw new Error(data?.message || "Settings load failed.");
       }
+      const categoryResponse = await fetch(`${API}/api/admin/categories`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const categoryData = await categoryResponse.json().catch(() => null);
+      setCategories((categoryData?.categories || []).filter((item) => item.active !== false));
       const next = editable(data.settings);
       setSettings(next);
       setSaved(next);
@@ -177,6 +184,14 @@ function FamilyEarningSettings({ token, isSuper, isFinance, onMessage }) {
       if (!row.effectiveFrom) {
         result[`${type}.effectiveFrom`] = "तारीख आवश्यक है";
       }
+      if (type === "timewise") {
+        for (const [category, value] of Object.entries(row.categoryPercentages || {})) {
+          const rate = Number(value);
+          if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+            result[`timewise.category.${category}`] = "0–100 के बीच होना चाहिए";
+          }
+        }
+      }
       for (const field of ["maxLevels", "chainLimit"]) {
         const n = Number(row[field]);
         if (!Number.isInteger(n) || n < 1 || n > 9) {
@@ -193,6 +208,21 @@ function FamilyEarningSettings({ token, isSuper, isFinance, onMessage }) {
       [type]: {
         ...settings[type],
         [field]: field === "enabled" ? Boolean(value) : value,
+      },
+    };
+    setSettings(next);
+    setErrors(validate(next));
+  }
+
+  function changeCategoryRate(category, value) {
+    const next = {
+      ...settings,
+      timewise: {
+        ...settings.timewise,
+        categoryPercentages: {
+          ...(settings.timewise.categoryPercentages || {}),
+          [category]: value,
+        },
       },
     };
     setSettings(next);
@@ -317,23 +347,56 @@ function FamilyEarningSettings({ token, isSuper, isFinance, onMessage }) {
                   {meta.hint}
                 </p>
 
-                <label style={{ fontSize: "12px", fontWeight: 700 }}>Commission %</label>
-                <div style={{ display: "flex", gap: "6px", alignItems: "center", margin: "4px 0 10px" }}>
-                  <input
-                    type="number"
-                    className="cm-input"
-                    min="0"
-                    max="100"
-                    step="0.5"
-                    value={row.percentage}
-                    disabled={!isSuper}
-                    onChange={(e) => change(type, "percentage", e.target.value)}
-                  />
-                  <span>%</span>
-                </div>
-                {errors[`${type}.percentage`] ? (
-                  <div className="cm-error">{errors[`${type}.percentage`]}</div>
-                ) : null}
+                {type === "timewise" ? (
+                  <div style={{ margin: "8px 0 14px", padding: "10px", border: BORDER, borderRadius: "8px" }}>
+                    <strong style={{ fontSize: "12px" }}>Category-wise Time-wise Commission (%)</strong>
+                    <p style={{ color: "#6b7280", fontSize: "11px", margin: "4px 0 10px" }}>
+                      हर खरीदे गए product की category के अनुसार अलग दर। खाली या 0% category पर commission नहीं बनेगा।
+                    </p>
+                    {categories.length ? categories.map((category) => {
+                      const name = category.name;
+                      return (
+                        <div key={category.id || name} style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: "8px", alignItems: "center", marginBottom: "7px" }}>
+                          <label style={{ fontSize: "12px" }}>{name}</label>
+                          <input
+                            type="number"
+                            className="cm-input"
+                            min="0"
+                            max="100"
+                            step="0.1"
+                            value={row.categoryPercentages?.[name] ?? ""}
+                            placeholder="0"
+                            disabled={!isSuper}
+                            onChange={(e) => changeCategoryRate(name, e.target.value)}
+                          />
+                          {errors[`timewise.category.${name}`] ? (
+                            <div className="cm-error" style={{ gridColumn: "1 / -1" }}>{errors[`timewise.category.${name}`]}</div>
+                          ) : null}
+                        </div>
+                      );
+                    }) : <p style={{ fontSize: "12px", color: "#b45309" }}>Category list नहीं मिली। Categories पहले Admin में जोड़ें।</p>}
+                  </div>
+                ) : (
+                  <>
+                    <label style={{ fontSize: "12px", fontWeight: 700 }}>Commission %</label>
+                    <div style={{ display: "flex", gap: "6px", alignItems: "center", margin: "4px 0 10px" }}>
+                      <input
+                        type="number"
+                        className="cm-input"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        value={row.percentage}
+                        disabled={!isSuper}
+                        onChange={(e) => change(type, "percentage", e.target.value)}
+                      />
+                      <span>%</span>
+                    </div>
+                    {errors[`${type}.percentage`] ? (
+                      <div className="cm-error">{errors[`${type}.percentage`]}</div>
+                    ) : null}
+                  </>
+                )}
 
                 <label style={{ fontSize: "12px", fontWeight: 700 }}>Effective from (IST)</label>
                 <input
