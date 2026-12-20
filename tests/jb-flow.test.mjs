@@ -94,6 +94,7 @@ async function startServer() {
         // Legacy flow test registers its own root member. Public
         // production registration still requires a sponsor.
         MLM_ALLOW_ROOT_REGISTRATION: "1",
+        JB_TEST_LOCAL: "1",
       },
     }
   );
@@ -117,8 +118,8 @@ async function startServer() {
         ready = true;
         break;
       }
-    } catch {
-      /* server not up yet */
+    } catch (error) {
+      console.log("READY CHECK ERROR:", error.message);
     }
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -430,6 +431,19 @@ async function runFlow() {
   });
   ok("MLM root member registered", mRoot.status === 201 && Boolean(mRoot.data.member?.memberId));
   const rootId = mRoot.data.member?.memberId;
+
+  const rootFamilyLogin = await req("POST", "/api/mlm/login", {
+    body: { memberId: rootId, password: "member123" },
+  });
+  ok("root Family login succeeds", rootFamilyLogin.status === 200 && Boolean(rootFamilyLogin.data.token));
+
+  const rootCustomerLogin = await req("POST", "/api/customers/login", {
+    body: { mobile: "9000000001", password: "member123" },
+  });
+  ok(
+    "Family member can login to Customer with same mobile and password",
+    rootCustomerLogin.status === 200 && Boolean(rootCustomerLogin.data.token)
+  );
 
   const mChild = await req("POST", "/api/mlm/register", {
     body: {

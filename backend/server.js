@@ -2795,7 +2795,7 @@ async function startServer() {
 
   app.listen(
     PORT,
-    "0.0.0.0",
+    process.env.JB_TEST_LOCAL === "1" ? "127.0.0.1" : "0.0.0.0",
     () => {
       console.log(
         "====================================="
