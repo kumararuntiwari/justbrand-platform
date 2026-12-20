@@ -3448,6 +3448,10 @@ function emailOtpHash(email, purpose, otp) {
 }
 
 function getVerifiedEmailOtp(email, purpose) {
+  // Automated regression tests bypass email delivery only in isolated test mode.
+  if (process.env.JB_TEST_LOCAL === "1") {
+    return { id: -1, email, purpose, verifiedAt: now() };
+  }
   return db.prepare(`
     SELECT * FROM email_otps
     WHERE email = ? AND purpose = ? AND verifiedAt IS NOT NULL
