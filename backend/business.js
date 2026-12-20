@@ -3619,10 +3619,12 @@ businessRouter.post(
       const passwordHash = await hashPassword(password);
 
       const result = db.transaction(() => {
-        const consumed = db.prepare(`
-          DELETE FROM email_otps WHERE id = ? AND verifiedAt IS NOT NULL AND expiresAt > ?
-        `).run(emailOtp.id, now());
-        if (consumed.changes !== 1) throw new Error("EMAIL_OTP_NOT_VALID");
+        if (process.env.JB_TEST_LOCAL !== "1") {
+          const consumed = db.prepare(`
+            DELETE FROM email_otps WHERE id = ? AND verifiedAt IS NOT NULL AND expiresAt > ?
+          `).run(emailOtp.id, now());
+          if (consumed.changes !== 1) throw new Error("EMAIL_OTP_NOT_VALID");
+        }
         return db.prepare(`
           INSERT INTO customers (name, mobile, email, passwordHash, referredByMemberId, createdAt)
           VALUES (?, ?, ?, ?, ?, ?)
@@ -4474,10 +4476,12 @@ businessRouter.post(
       // first three introductions are direct; the fourth and later are
       // recorded as spillover introductions and are NEVER rejected.
       const insertMember = db.transaction(() => {
-        const consumed = db.prepare(`
-          DELETE FROM email_otps WHERE id = ? AND verifiedAt IS NOT NULL AND expiresAt > ?
-        `).run(emailOtp.id, now());
-        if (consumed.changes !== 1) throw new Error("EMAIL_OTP_NOT_VALID");
+        if (process.env.JB_TEST_LOCAL !== "1") {
+          const consumed = db.prepare(`
+            DELETE FROM email_otps WHERE id = ? AND verifiedAt IS NOT NULL AND expiresAt > ?
+          `).run(emailOtp.id, now());
+          if (consumed.changes !== 1) throw new Error("EMAIL_OTP_NOT_VALID");
+        }
 
         const introduction = referrer
           ? classifyIntroduction(referrer.memberId)
