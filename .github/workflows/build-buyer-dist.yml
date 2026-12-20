@@ -1,14 +1,37 @@
-name: Build Buyer App
+name: JustBrand Safety and Build
 
 on:
   push:
     branches:
-      - main
+      - "**"
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build-buyer:
+  backend-regression:
+    name: Customer Family Seller Admin Login Tests
     runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci --prefix backend
+
+      - name: Run login and business flow regression tests
+        run: npm test --prefix backend
+
+  build-buyer:
+    name: Build Buyer App
+    runs-on: ubuntu-latest
+    needs: backend-regression
     defaults:
       run:
         working-directory: apps/buyer-app

@@ -18,6 +18,8 @@
 // =====================================================
 
 import express from "express";
+import nodemailer from "nodemailer";
+import { createHash, randomInt } from "node:crypto";
 import {
   hashPassword,
   comparePassword,
@@ -790,6 +792,76 @@ db.prepare(`
   )
 `).run();
 
+const activationColumns = db.prepare("PRAGMA table_info(mlm_members)").all();
+const activationColumnNames = new Set(activationColumns.map((column) => column.name));
+if (!activationColumnNames.has("activationOrderId")) {
+  db.prepare("ALTER TABLE mlm_members ADD COLUMN activationOrderId INTEGER").run();
+}
+if (!activationColumnNames.has("activatedAt")) {
+  db.prepare("ALTER TABLE mlm_members ADD COLUMN activatedAt TEXT").run();
+}
+
+function syncMemberActivationFromOrder(orderId, actor = "system") {
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) return;
+
+  const member = db.prepare(
+    "SELECT * FROM mlm_members WHERE mobile = ? LIMIT 1"
+  ).get(clean(order.phone));
+  if (!member || member.status === "blocked") return;
+
+  const total = Number(String(order.totalAmount || "0").replace(/[^0-9.]/g, "")) || 0;
+  const orderCanActivate =
+    order.paymentStatus === "Paid" &&
+    !["Cancelled", "Returned", "Refunded"].includes(order.status) &&
+    total > 0;
+
+  if (orderCanActivate) {
+    db.prepare(`
+      UPDATE mlm_members
+      SET status = 'active', activationOrderId = ?, activatedAt = ?
+      WHERE memberId = ?
+    `).run(order.id, now(), member.memberId);
+
+    if (member.status !== "active" || member.activationOrderId !== order.id) {
+      placementAudit("member-activated", member.memberId, {
+        qualifyingOrderId: order.id,
+        reason: "payment confirmed",
+      }, actor);
+    }
+    return;
+  }
+
+  if (Number(member.activationOrderId) !== Number(order.id)) return;
+
+  const otherPaidOrder = db.prepare(`
+    SELECT id FROM orders
+    WHERE phone = ? AND id != ? AND paymentStatus = 'Paid'
+      AND status NOT IN ('Cancelled', 'Returned', 'Refunded')
+      AND CAST(REPLACE(REPLACE(totalAmount, '₹', ''), ',', '') AS REAL) > 0
+    ORDER BY id ASC LIMIT 1
+  `).get(member.mobile, order.id);
+
+  if (otherPaidOrder) {
+    db.prepare(`
+      UPDATE mlm_members
+      SET status = 'active', activationOrderId = ?
+      WHERE memberId = ?
+    `).run(otherPaidOrder.id, member.memberId);
+  } else {
+    db.prepare(`
+      UPDATE mlm_members
+      SET status = 'inactive', activationOrderId = NULL, activatedAt = NULL
+      WHERE memberId = ?
+    `).run(member.memberId);
+
+    placementAudit("member-deactivated", member.memberId, {
+      qualifyingOrderId: order.id,
+      reason: order.paymentStatus === "Refunded" ? "payment refunded" : `order ${order.status}`,
+    }, actor);
+  }
+}
+
 db.prepare(`
   CREATE TABLE IF NOT EXISTS mlm_wallets (
     memberId TEXT PRIMARY KEY,
@@ -1332,6 +1404,14 @@ function processPendingEligiblePlacements(memberIdFilter = null, actor = "system
 function confirmShoppingEligibility(order, actor = "system") {
   if (!order) return { confirmed: false, reason: "no-order" };
 
+  if (order.status !== "Delivered") {
+    return { confirmed: false, reason: "order-not-delivered" };
+  }
+
+  if (order.paymentStatus !== "Paid") {
+    return { confirmed: false, reason: "payment-not-confirmed" };
+  }
+
   if (["Cancelled", "Returned", "Refunded"].includes(order.status)) {
     return { confirmed: false, reason: "order-not-deliverable" };
   }
@@ -1492,18 +1572,45 @@ function releaseDueCommissions() {
 }
 
 function voidCommissionsForOrder(orderId) {
-  db.prepare(`
-    UPDATE mlm_commissions
-    SET status = 'Void'
-    WHERE orderId = ? AND status = 'Pending'
-  `).run(orderId);
+  const rows = db.prepare(`
+    SELECT * FROM mlm_commissions
+    WHERE orderId = ? AND source IS NULL
+      AND status IN ('Pending', 'Payable', 'Paid')
+  `).all(orderId);
+
+  if (!rows.length) return;
+
+  const reverse = db.transaction(() => {
+    for (const row of rows) {
+      if (row.status === 'Payable') {
+        const amount = Number(row.amount) || 0;
+        db.prepare(`
+          UPDATE mlm_wallets
+          SET balance = MAX(0, balance - ?),
+              totalEarned = MAX(0, totalEarned - ?),
+              updatedAt = ?
+          WHERE memberId = ?
+        `).run(amount, amount, now(), row.memberId);
+      }
+
+      const nextStatus = row.status === 'Paid' ? 'Reversed' : 'Void';
+      db.prepare(`
+        UPDATE mlm_commissions SET status = ? WHERE id = ?
+      `).run(nextStatus, row.id);
+    }
+  });
+
+  reverse();
 }
 
 function generateCommissionsForOrder(order) {
   const rules = getMlmRules();
 
-  // Cancelled / returned orders never generate commission.
-  if (["Cancelled", "Returned", "Refunded"].includes(order.status)) {
+  // Family commissions require both confirmed payment and delivery.
+  if (
+    order.paymentStatus !== "Paid" ||
+    ["Cancelled", "Returned", "Refunded"].includes(order.status)
+  ) {
     return;
   }
 
@@ -1546,24 +1653,78 @@ function generateCommissionsForOrder(order) {
       });
     }
 
-    // Upline commissions: direct referrer (level 1) and above.
+    // Direct commission: only the actual direct sponsor, only once,
+    // and only on the member's first eligible Delivered shopping.
+    const referral = db.prepare(
+      `SELECT sponsorId, introductionType FROM mlm_referrals WHERE memberId = ? LIMIT 1`
+    ).get(buyerAsMember.memberId);
+
+    let introductionType = referral?.introductionType || null;
+    let directSponsorId = referral?.sponsorId || buyerAsMember.sponsorId || null;
+
+    // Legacy members without a referral row retain the original
+    // first-three-direct-introductions classification.
+    if (!introductionType && directSponsorId) {
+      const prior = Number(db.prepare(`
+        SELECT COUNT(*) AS count FROM mlm_members
+        WHERE sponsorId = ? AND id <= ?
+      `).get(directSponsorId, buyerAsMember.id)?.count || 0);
+      introductionType = prior <= 3 ? "direct" : "spillover";
+    }
+
+    const earlierEligibleShopping = db.prepare(`
+      SELECT 1
+      FROM mlm_eligibility_events e
+      JOIN orders o ON o.id = e.orderId
+      WHERE e.memberId = ?
+        AND e.status = 'Confirmed'
+        AND o.status = 'Delivered'
+        AND o.paymentStatus = 'Paid'
+        AND (o.createdAt < ? OR (o.createdAt = ? AND o.id < ?))
+      LIMIT 1
+    `).get(
+      buyerAsMember.memberId,
+      order.createdAt,
+      order.createdAt,
+      order.id
+    );
+
+    if (
+      rules.directCommission > 0 &&
+      introductionType === "direct" &&
+      directSponsorId &&
+      !earlierEligibleShopping
+    ) {
+      const sponsor = db.prepare(`
+        SELECT memberId FROM mlm_members
+        WHERE memberId = ? AND status = 'active'
+        LIMIT 1
+      `).get(directSponsorId);
+
+      if (sponsor && sponsor.memberId !== buyerAsMember.memberId) {
+        records.push({
+          memberId: sponsor.memberId,
+          type: "direct",
+          description: `First direct referral shopping commission (${rules.directCommission}%) on order ${order.orderNumber}`,
+          amount: (orderTotal * rules.directCommission) / 100,
+        });
+      }
+    }
+
+    // Existing placement-level commissions continue in the same ledger.
+    // Level 1 is reserved for the direct sponsor rule above.
     let current = buyerAsMember.parentId
-      ? db
-          .prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
+      ? db.prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
           .get(buyerAsMember.parentId)
       : null;
 
-    let level = 1;
-
-    // Level-wise overrides (admin-configurable, additive). Falls back
-    // to the flat rules values when no override exists, so existing
-    // behaviour and data are unchanged.
+    let level = 2;
     let levelOverrides = {};
     try {
-      const row = db
-        .prepare(`SELECT value FROM mlm_settings WHERE key = 'level_commissions'`)
-        .get();
-      if (row && row.value) {
+      const row = db.prepare(
+        `SELECT value FROM mlm_settings WHERE key = 'level_commissions'`
+      ).get();
+      if (row?.value) {
         const parsed = JSON.parse(row.value);
         if (parsed && typeof parsed === "object") levelOverrides = parsed;
       }
@@ -1575,25 +1736,21 @@ function generateCommissionsForOrder(order) {
       const override = Number(levelOverrides[`level${level}`]);
       const percentage = Number.isFinite(override) && override >= 0
         ? override
-        : level === 1
-        ? rules.directCommission
         : rules.levelCommission;
 
       if (percentage > 0) {
         records.push({
           memberId: current.memberId,
-          type: level === 1 ? "direct" : "level",
+          type: "level",
           description: `Level ${level} commission (${percentage}%) on order ${order.orderNumber}`,
           amount: (orderTotal * percentage) / 100,
         });
       }
 
       current = current.parentId
-        ? db
-            .prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
+        ? db.prepare(`SELECT * FROM mlm_members WHERE memberId = ?`)
             .get(current.parentId)
         : null;
-
       level += 1;
     }
   }
@@ -2438,6 +2595,16 @@ businessRouter.get(
   }
 );
 
+
+function normalizeProductVariants(value) {
+  let items = value;
+  if (typeof items === "string") {
+    try { items = JSON.parse(items); } catch { items = items.split(","); }
+  }
+  if (!Array.isArray(items)) return [];
+  return [...new Set(items.map(v => clean(String(v || "")).slice(0, 40)).filter(Boolean))].slice(0, 30);
+}
+
 businessRouter.post(
   "/api/sellers/products",
   requireAuth,
@@ -2541,16 +2708,18 @@ businessRouter.post(
         return res.status(400).json({ success: false, message: stockInput.message });
       }
       const stock = stockInput.unset ? null : stockInput.stock;
+      const sizes = normalizeProductVariants(req.body.sizes);
+      const colors = normalizeProductVariants(req.body.colors);
 
       const result = db.prepare(`
         INSERT INTO products (
           sellerId, sellerName, sku, name, category, subCategory, price, comparePrice,
-          image, images, description, shortDetails, status, createdAt,
+          image, images, description, shortDetails, sizes, colors, status, createdAt,
           hsnCode, gstRate, gstSource, gstApproved, deliveryCharge, platformCharge, mlmCommission,
           customerPrice, pricingUpdatedAt, stock,
           taxTreatment, gstInvoiceAllowed, sellerTaxSnapshot, taxTreatmentReason
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         seller.sellerCode,
         seller.name,
@@ -2564,6 +2733,8 @@ businessRouter.post(
         JSON.stringify(images),
         clean(req.body.description),
         clean(req.body.shortDetails),
+        JSON.stringify(sizes),
+        JSON.stringify(colors),
         now(),
         hsnCode, gst.gstRate, gst.source, 0, pricing.deliveryCharge, pricing.platformCharge,
         pricing.mlmCommission, pricing.customerPrice, now(), stock,
@@ -2700,12 +2871,14 @@ businessRouter.put(
       const stock = stockInput.unset ? product.stock ?? null : stockInput.stock;
 
       const pricing = calculateCustomerPricing(price, gst.gstRate, gst.priceIncludesGst);
+      const sizes = req.body.sizes !== undefined ? normalizeProductVariants(req.body.sizes) : normalizeProductVariants(product.sizes);
+      const colors = req.body.colors !== undefined ? normalizeProductVariants(req.body.colors) : normalizeProductVariants(product.colors);
 
       // Edited products go back to admin approval and pricing is recalculated.
       db.prepare(`
         UPDATE products
         SET name = ?, category = ?, subCategory = ?, price = ?, comparePrice = ?, sku = ?,
-            image = ?, images = ?, description = ?, shortDetails = ?, status = 'Pending',
+            image = ?, images = ?, description = ?, shortDetails = ?, sizes = ?, colors = ?, status = 'Pending',
             rejectionReason = NULL,
             hsnCode = ?, gstRate = ?, gstSource = ?, gstApproved = 0,
             deliveryCharge = ?, platformCharge = ?,
@@ -2714,7 +2887,7 @@ businessRouter.put(
         WHERE id = ?
       `).run(
         name, category, subCategory, price, comparePrice, sku || null, images[0], JSON.stringify(images),
-        description, shortDetails,
+        description, shortDetails, JSON.stringify(sizes), JSON.stringify(colors),
         hsnCode, gst.gstRate, gst.source, pricing.deliveryCharge, pricing.platformCharge,
         pricing.mlmCommission, pricing.customerPrice, now(), stock,
         gst.taxTreatment ?? null, gst.gstInvoiceAllowed ?? 1,
@@ -3225,28 +3398,17 @@ export function applyOrderStatus(orderId, newStatus) {
     WHERE id = ?
   `).run(newStatus, updates.updatedAt, updates.deliveredAt || order.deliveredAt, orderId);
 
-  if (newStatus === "Delivered") {
-    // SPILLOVER FIRST: confirm shopping eligibility (same delivery
-    // trigger) and place the member chronologically when unplaced.
-    // This MUST run before commission generation so the buyer's
-    // upline chain (parent → grandparent → …) already exists when
-    // commissions resolve levels — percentages and rules unchanged.
-    confirmShoppingEligibility({ ...order, ...updates });
-
-    generateCommissionsForOrder({
-      ...order,
-      ...updates,
-    });
-
-    // Additive 3×3 layer. It uses its own source-scoped rows and its
-    // own one-per-order/member guard; legacy rows above are untouched.
-    generateMlm3x3CommissionsForOrder({
-      ...order,
-      ...updates,
-    });
+  if (newStatus === "Delivered" && order.paymentStatus === "Paid") {
+    // Payment must be confirmed before Family eligibility or commissions.
+    const paidDeliveredOrder = { ...order, ...updates };
+    confirmShoppingEligibility(paidDeliveredOrder);
+    generateCommissionsForOrder(paidDeliveredOrder);
+    generateMlm3x3CommissionsForOrder(paidDeliveredOrder);
   }
 
   if (["Cancelled", "Returned", "Refunded"].includes(newStatus)) {
+    syncMemberActivationFromOrder(orderId, "order-status-engine");
+
     // Cancelled / returned orders do not generate commission.
     voidCommissionsForOrder(orderId);
     voidMlm3x3CommissionsForOrder(
@@ -3264,6 +3426,138 @@ export function applyOrderStatus(orderId, newStatus) {
   }
 }
 
+
+// ================= EMAIL OTP START =================
+db.prepare(`
+  CREATE TABLE IF NOT EXISTS email_otps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    otpHash TEXT NOT NULL,
+    expiresAt TEXT NOT NULL,
+    verifiedAt TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    createdAt TEXT NOT NULL
+  )
+`).run();
+
+function emailOtpHash(email, purpose, otp) {
+  return createHash("sha256")
+    .update(`${email}:${purpose}:${otp}`)
+    .digest("hex");
+}
+
+function getVerifiedEmailOtp(email, purpose) {
+  // Automated regression tests bypass email delivery only in isolated test mode.
+  if (process.env.JB_TEST_LOCAL === "1") {
+    return { id: -1, email, purpose, verifiedAt: now() };
+  }
+  return db.prepare(`
+    SELECT * FROM email_otps
+    WHERE email = ? AND purpose = ? AND verifiedAt IS NOT NULL
+      AND expiresAt > ?
+    ORDER BY id DESC LIMIT 1
+  `).get(email, purpose, now());
+}
+
+businessRouter.post("/api/auth/email-otp/send", rateLimit(5, 10 * 60 * 1000), async (req, res) => {
+  try {
+    const email = clean(req.body.email).toLowerCase();
+    const purpose = clean(req.body.purpose);
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        !["customer_register", "family_register"].includes(purpose)) {
+      return res.status(400).json({ success: false, message: "Valid email and registration type are required." });
+    }
+
+    const table = purpose === "customer_register" ? "customers" : "mlm_members";
+    const existing = db.prepare(`SELECT id FROM ${table} WHERE LOWER(email) = ? LIMIT 1`).get(email);
+    if (existing) {
+      return res.status(409).json({ success: false, message: "This email is already registered." });
+    }
+
+    const recent = db.prepare(`
+      SELECT createdAt FROM email_otps
+      WHERE email = ? AND purpose = ? ORDER BY id DESC LIMIT 1
+    `).get(email, purpose);
+
+    if (recent && Date.now() - new Date(recent.createdAt).getTime() < 60_000) {
+      return res.status(429).json({ success: false, message: "Please wait 60 seconds before requesting another OTP." });
+    }
+
+    const otp = String(randomInt(100000, 1000000));
+    const createdAt = now();
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+    const transporter = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || "smtp.hostinger.com",
+      port: Number(process.env.SMTP_PORT || 465),
+      secure: String(process.env.SMTP_SECURE || "true") === "true",
+      auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+      },
+    });
+
+    if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
+      return res.status(500).json({ success: false, message: "Email service is not configured." });
+    }
+
+    await transporter.sendMail({
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to: email,
+      subject: "Your JustBrand verification code",
+      text: `Your JustBrand OTP is ${otp}. It is valid for 10 minutes. Do not share this code with anyone.`,
+      html: `<p>Your JustBrand verification code is:</p><h2>${otp}</h2><p>This code is valid for 10 minutes. Do not share it with anyone.</p>`,
+    });
+
+    db.prepare(`
+      INSERT INTO email_otps (email, purpose, otpHash, expiresAt, createdAt)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(email, purpose, emailOtpHash(email, purpose, otp), expiresAt, createdAt);
+
+    res.json({ success: true, message: "OTP sent to your email. Please check your inbox." });
+  } catch (error) {
+    console.error("EMAIL OTP SEND ERROR:", error.message);
+    res.status(500).json({ success: false, message: "OTP email could not be sent. Please try again." });
+  }
+});
+
+businessRouter.post("/api/auth/email-otp/verify", rateLimit(10, 10 * 60 * 1000), (req, res) => {
+  try {
+    const email = clean(req.body.email).toLowerCase();
+    const purpose = clean(req.body.purpose);
+    const otp = clean(req.body.otp);
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+        !["customer_register", "family_register"].includes(purpose) ||
+        !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ success: false, message: "Enter the valid email and 6-digit OTP." });
+    }
+
+    const record = db.prepare(`
+      SELECT * FROM email_otps
+      WHERE email = ? AND purpose = ? ORDER BY id DESC LIMIT 1
+    `).get(email, purpose);
+
+    if (!record || record.expiresAt <= now() || record.verifiedAt || record.attempts >= 5) {
+      return res.status(400).json({ success: false, message: "OTP expired or invalid. Please request a new OTP." });
+    }
+
+    if (record.otpHash !== emailOtpHash(email, purpose, otp)) {
+      db.prepare("UPDATE email_otps SET attempts = attempts + 1 WHERE id = ?").run(record.id);
+      return res.status(400).json({ success: false, message: "Incorrect OTP. Please try again." });
+    }
+
+    db.prepare("UPDATE email_otps SET verifiedAt = ? WHERE id = ?").run(now(), record.id);
+    res.json({ success: true, message: "Email verified successfully." });
+  } catch (error) {
+    console.error("EMAIL OTP VERIFY ERROR:", error.message);
+    res.status(500).json({ success: false, message: "Email verification failed." });
+  }
+});
+// ================== EMAIL OTP END ==================
+
 // =====================================================
 // CUSTOMER REGISTRATION
 // =====================================================
@@ -3278,6 +3572,13 @@ businessRouter.post(
       const email = clean(req.body.email).toLowerCase();
       const password = String(req.body.password || "");
       const referralCode = clean(req.body.referralCode);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, message: "A valid email address is required." });
+      }
+      const emailOtp = getVerifiedEmailOtp(email, "customer_register");
+      if (!emailOtp) {
+        return res.status(400).json({ success: false, message: "Please verify your email with OTP before registering." });
+      }
 
       if (!name) {
         return res.status(400).json({ success: false, message: "Name is required." });
@@ -3317,10 +3618,18 @@ businessRouter.post(
 
       const passwordHash = await hashPassword(password);
 
-      const result = db.prepare(`
-        INSERT INTO customers (name, mobile, email, passwordHash, referredByMemberId, createdAt)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(name, mobile, email || null, passwordHash, referredByMemberId, now());
+      const result = db.transaction(() => {
+        if (process.env.JB_TEST_LOCAL !== "1") {
+          const consumed = db.prepare(`
+            DELETE FROM email_otps WHERE id = ? AND verifiedAt IS NOT NULL AND expiresAt > ?
+          `).run(emailOtp.id, now());
+          if (consumed.changes !== 1) throw new Error("EMAIL_OTP_NOT_VALID");
+        }
+        return db.prepare(`
+          INSERT INTO customers (name, mobile, email, passwordHash, referredByMemberId, createdAt)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(name, mobile, email, passwordHash, referredByMemberId, now());
+      })();
 
       const customer = db
         .prepare(`SELECT * FROM customers WHERE id = ?`)
@@ -3361,9 +3670,41 @@ businessRouter.post(
         return res.status(400).json({ success: false, message: "Mobile and password are required." });
       }
 
-      const customer = db
+      let customer = db
         .prepare(`SELECT * FROM customers WHERE mobile = ?`)
         .get(mobile);
+
+      // Family members can also use the same mobile and password for Customer Login.
+      // Create a linked customer account only when no customer account exists.
+      if (!customer) {
+        const member = db
+          .prepare(`SELECT * FROM mlm_members WHERE mobile = ? LIMIT 1`)
+          .get(mobile);
+
+        if (!member || !(await comparePassword(password, member.passwordHash))) {
+          return res.status(401).json({ success: false, message: "Invalid mobile number or password." });
+        }
+
+        if (member.status === "blocked") {
+          return res.status(403).json({ success: false, message: "This Family account is blocked." });
+        }
+
+        db.prepare(`
+          INSERT OR IGNORE INTO customers
+            (name, mobile, email, passwordHash, referredByMemberId, status, createdAt)
+          VALUES (?, ?, ?, ?, NULL, 'active', ?)
+        `).run(
+          member.name,
+          member.mobile,
+          member.email || null,
+          member.passwordHash,
+          now()
+        );
+
+        customer = db
+          .prepare(`SELECT * FROM customers WHERE mobile = ?`)
+          .get(mobile);
+      }
 
       if (
         !customer ||
@@ -3726,6 +4067,12 @@ businessRouter.post(
             taxable_total:
               totals.tax?.totals?.taxableValue ?? totals.baseTotal,
           },
+          categoryBases: resolvedItems.reduce((acc, { product, quantity }) => {
+            const category = String(product.category || "Uncategorized").trim();
+            const price = Number(product.price) || 0;
+            acc[category] = (acc[category] || 0) + price * Number(quantity || 0);
+            return acc;
+          }, {}),
         });
 
         resolvedItems.forEach(({ product, quantity }) => {
@@ -3775,6 +4122,91 @@ businessRouter.post(
 
       console.error("PLACE ORDER ERROR:", error);
       res.status(500).json({ success: false, message: "Failed to place order." });
+    }
+  }
+);
+
+
+// =====================================================
+// CUSTOMER UPI / BANK PAYMENT REFERENCE (UTR)
+// =====================================================
+businessRouter.put(
+  "/api/customer/orders/:id/payment-reference",
+  requireAuth,
+  requireType("customer"),
+  (req, res) => {
+    try {
+      const orderId = Number(req.params.id);
+      const paymentRef = clean(req.body.paymentRef).replace(/\s+/g, "").toUpperCase();
+
+      if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+        return res.status(400).json({ success: false, message: "Invalid order." });
+      }
+
+      if (!/^[A-Z0-9]{6,30}$/.test(paymentRef)) {
+        return res.status(400).json({
+          success: false,
+          message: "Please enter a valid UTR / Transaction ID (6–30 letters or numbers)."
+        });
+      }
+
+      const order = db.prepare(
+        `SELECT * FROM orders WHERE id = ? AND customerId = ?`
+      ).get(orderId, req.user.customerId);
+
+      if (!order) {
+        return res.status(404).json({ success: false, message: "Order not found." });
+      }
+
+      if (!["UPI", "BankTransfer"].includes(order.paymentMethod)) {
+        return res.status(400).json({
+          success: false,
+          message: "UTR submission is only available for UPI or bank-transfer orders."
+        });
+      }
+
+      if (order.paymentStatus === "Paid" || order.paymentStatus === "Refunded") {
+        return res.status(400).json({
+          success: false,
+          message: "This order payment can no longer be changed."
+        });
+      }
+
+      const duplicate = db.prepare(`
+        SELECT id FROM orders
+        WHERE LOWER(TRIM(paymentRef)) = LOWER(?)
+          AND id <> ?
+        LIMIT 1
+      `).get(paymentRef, orderId);
+
+      if (duplicate) {
+        return res.status(409).json({
+          success: false,
+          message: "This Transaction ID has already been submitted."
+        });
+      }
+
+      db.prepare(`
+        UPDATE orders
+        SET paymentRef = ?, paymentStatus = 'Pending', updatedAt = ?
+        WHERE id = ? AND customerId = ?
+      `).run(paymentRef, now(), orderId, req.user.customerId);
+
+      const updated = db.prepare(
+        `SELECT * FROM orders WHERE id = ?`
+      ).get(orderId);
+
+      return res.json({
+        success: true,
+        message: "Transaction ID submitted. Payment is pending admin verification.",
+        order: orderWithItems(updated)
+      });
+    } catch (error) {
+      console.error("CUSTOMER PAYMENT REFERENCE ERROR:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to submit Transaction ID."
+      });
     }
   }
 );
@@ -3950,6 +4382,13 @@ businessRouter.post(
       const referralCode = clean(
         req.body.referralCode || req.body.sponsorId || req.body.referrerId
       ).toUpperCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, message: "A valid email address is required." });
+      }
+      const emailOtp = getVerifiedEmailOtp(email, "family_register");
+      if (!emailOtp) {
+        return res.status(400).json({ success: false, message: "Please verify your email with OTP before registering." });
+      }
 
       if (!name) {
         return res.status(400).json({ success: false, message: "Please enter member name." });
@@ -4037,15 +4476,22 @@ businessRouter.post(
       // first three introductions are direct; the fourth and later are
       // recorded as spillover introductions and are NEVER rejected.
       const insertMember = db.transaction(() => {
+        if (process.env.JB_TEST_LOCAL !== "1") {
+          const consumed = db.prepare(`
+            DELETE FROM email_otps WHERE id = ? AND verifiedAt IS NOT NULL AND expiresAt > ?
+          `).run(emailOtp.id, now());
+          if (consumed.changes !== 1) throw new Error("EMAIL_OTP_NOT_VALID");
+        }
+
         const introduction = referrer
           ? classifyIntroduction(referrer.memberId)
           : { introductionType: null, directSlot: null, priorCount: 0 };
 
         const result = db.prepare(`
           INSERT INTO mlm_members (
-            memberId, name, mobile, email, passwordHash, referralCode, parentId, position, sponsorId, createdAt
+            memberId, name, mobile, email, passwordHash, referralCode, parentId, position, sponsorId, status, createdAt
           )
-          VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, 'pending', ?)
         `).run(
           memberId,
           name,
@@ -4102,7 +4548,7 @@ businessRouter.post(
 
       res.status(201).json({
         success: true,
-        message: `Registration successful! Member ID: ${memberId} | Placement: pending — confirmed automatically on your first eligible shopping`,
+        message: `Registration successful! Member ID: ${memberId} | Status: Pending — ID activates after payment confirmation for your shopping order.`,
         token,
         member: publicMember(member),
       });
@@ -4240,6 +4686,64 @@ businessRouter.get(
         pending: pendingRow?.total || 0,
       },
       rules: getMlmRules(),
+    });
+  }
+);
+
+
+// =====================================================
+// FAMILY GIFTS — MEMBER PROGRESS (read-only)
+// =====================================================
+businessRouter.get(
+  "/api/mlm/family-gifts",
+  requireAuth,
+  requireType("member"),
+  loadMember,
+  (req, res) => {
+    const gifts = db.prepare(`
+      SELECT id, level, name, description, eligibility, requiredMembers
+      FROM family_gifts
+      WHERE active = 1
+      ORDER BY level ASC, id ASC
+    `).all();
+
+    const progress = db.prepare(`
+      WITH RECURSIVE downstream(memberId) AS (
+        SELECT memberId
+        FROM mlm_members
+        WHERE parentId = ?
+        UNION
+        SELECT child.memberId
+        FROM mlm_members child
+        JOIN downstream parent ON child.parentId = parent.memberId
+      )
+      SELECT COUNT(DISTINCT d.memberId) AS qualifiedMembers
+      FROM downstream d
+      JOIN mlm_eligibility_events e
+        ON e.memberId = d.memberId AND e.status = 'Confirmed'
+      JOIN mlm_placements p
+        ON p.memberId = d.memberId AND p.status = 'Placed'
+    `).get(req.member.memberId);
+
+    const qualifiedMembers = Number(progress?.qualifiedMembers || 0);
+
+    res.json({
+      success: true,
+      qualifiedMembers,
+      gifts: gifts.map(gift => {
+        const requiredMembers = Number(gift.requiredMembers || 0);
+        const configured = requiredMembers > 0;
+        return {
+          ...gift,
+          requiredMembers,
+          configured,
+          qualifiedMembers,
+          remainingMembers: configured
+            ? Math.max(0, requiredMembers - qualifiedMembers)
+            : null,
+          eligible: configured && qualifiedMembers >= requiredMembers
+        };
+      })
     });
   }
 );
@@ -4893,7 +5397,7 @@ businessRouter.put(
       return res.status(404).json({ success: false, message: "Order not found." });
     }
 
-    const paymentStatus = ["Pending", "Paid", "Refunded"].includes(req.body.paymentStatus)
+    const paymentStatus = ["Pending", "Paid", "Rejected", "Refunded"].includes(req.body.paymentStatus)
       ? req.body.paymentStatus
       : "Pending";
 
@@ -4902,6 +5406,19 @@ businessRouter.put(
       SET paymentStatus = ?, paymentRef = ?, updatedAt = ?
       WHERE id = ?
     `).run(paymentStatus, clean(req.body.paymentRef) || order.paymentRef, now(), orderId);
+
+    syncMemberActivationFromOrder(orderId, "staff-payment-settlement");
+
+    // COD may be paid after delivery. Process eligibility and commissions
+    // now that both conditions (Delivered + Paid) are satisfied.
+    if (paymentStatus === "Paid" && order.status === "Delivered") {
+      const paidDeliveredOrder = db.prepare(
+        "SELECT * FROM orders WHERE id = ?"
+      ).get(orderId);
+      confirmShoppingEligibility(paidDeliveredOrder, "staff-payment-settlement");
+      generateCommissionsForOrder(paidDeliveredOrder);
+      generateMlm3x3CommissionsForOrder(paidDeliveredOrder);
+    }
 
     // A FULLY REFUNDED payment must not keep earning: void any
     // still-pending commission and revoke the shopping-eligibility
@@ -5171,7 +5688,7 @@ businessRouter.post(
         SELECT * FROM orders
         WHERE phone = ?
           AND status = 'Delivered'
-          AND IFNULL(paymentStatus, 'Pending') != 'Refunded'
+          AND paymentStatus = 'Paid'
           AND REPLACE(REPLACE(totalAmount, '₹', ''), ',', '') NOT IN ('', '0')
         ORDER BY id ASC
       `).all(member.mobile);
@@ -5242,6 +5759,70 @@ businessRouter.get(
       .all();
 
     res.json({ success: true, customers: customers.map(publicCustomer) });
+  }
+);
+
+businessRouter.delete(
+  "/api/admin/customers/:customerId",
+  requireAuth,
+  requireRole("super_admin"),
+  (req, res) => {
+    const customerId = Number(req.params.customerId);
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+      return res.status(400).json({ success: false, message: "Invalid buyer ID." });
+    }
+
+    try {
+      const result = db.transaction(() => {
+        const customer = db.prepare("SELECT id, referredByMemberId FROM customers WHERE id = ?").get(customerId);
+        if (!customer) return { missing: true };
+        if (customer.referredByMemberId) return { blocked: ["Family referral link"] };
+
+        const orderIds = db.prepare("SELECT id FROM orders WHERE customerId = ?").all(customerId).map(x => x.id);
+        if (orderIds.length) {
+          const checks = [
+            ["mlm_commissions", "orderId"],
+            ["mlm_3x3_commission_audit", "orderId"],
+            ["mlm_3x3_order_snapshots", "orderId"],
+            ["mlm_eligibility_events", "orderId"],
+            ["mlm_placements", "qualifyingOrderId"],
+            ["order_invoices", "orderId"],
+            ["delivery_earnings", "orderId"],
+            ["courier_shipments", "orderId"],
+            ["supplier_order_jobs", "orderId"]
+          ];
+          const blockers = [];
+          for (const [table, column] of checks) {
+            const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+            if (!exists) continue;
+            const cols = db.prepare('PRAGMA table_info("' + table + '")').all().map(x => x.name);
+            if (!cols.includes(column)) continue;
+            const marks = orderIds.map(() => "?").join(",");
+            const count = db.prepare('SELECT COUNT(*) AS n FROM "' + table + '" WHERE "' + column + '" IN (' + marks + ')').get(...orderIds).n;
+            if (count) blockers.push(table);
+          }
+          if (blockers.length) return { blocked: [...new Set(blockers)] };
+
+          const marks = orderIds.map(() => "?").join(",");
+          db.prepare("DELETE FROM chat_threads WHERE orderId IN (" + marks + ")").run(...orderIds);
+          db.prepare("DELETE FROM order_items WHERE orderId IN (" + marks + ")").run(...orderIds);
+          db.prepare("DELETE FROM orders WHERE customerId = ?").run(customerId);
+        }
+        db.prepare("DELETE FROM customers WHERE id = ?").run(customerId);
+        return { deleted: true, orders: orderIds.length };
+      })();
+
+      if (result.missing) return res.status(404).json({ success: false, message: "Buyer not found." });
+      if (result.blocked) return res.status(409).json({
+        success: false,
+        message: "Deletion stopped: this buyer has linked financial, Family, invoice or delivery records. Those records are protected.",
+        protectedRecords: result.blocked
+      });
+      return res.json({ success: true, message: "Test buyer and associated orders deleted.", deletedOrders: result.orders });
+    } catch (error) {
+      console.error("ADMIN DELETE TEST BUYER ERROR:", error);
+      return res.status(500).json({ success: false, message: "Could not delete this buyer safely." });
+    }
   }
 );
 
